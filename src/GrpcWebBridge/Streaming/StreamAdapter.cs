@@ -5,9 +5,11 @@
 // =============================================================================
 
 using System.Buffers;
+using System.Diagnostics;
 using GrpcWebBridge.Domain;
 using GrpcWebBridge.Domain.Exceptions;
 using GrpcWebBridge.Domain.Models;
+using GrpcWebBridge.Telemetry;
 using Microsoft.Extensions.Logging;
 
 namespace GrpcWebBridge.Streaming;
@@ -21,8 +23,13 @@ public sealed class StreamAdapter : IDisposable
 {
     private const int GrpcFrameHeaderSize = 5;
     private const byte DataFrameFlag = 0x00;
+    private const byte CompressedFrameFlag = 0x01;
     private const byte TrailerFrameFlag = 0x80;
     private const int MaxFrameSize = 4 * 1024 * 1024; // 4 MB
+    private const string FrameTypeData = "data";
+    private const string FrameTypeTrailer = "trailer";
+    private const string DirectionEncode = "encode";
+    private const string DirectionDecode = "decode";
 
     private readonly ILogger<StreamAdapter> _logger;
     private readonly IStreamingSessionManager _sessionManager;
@@ -40,12 +47,30 @@ public sealed class StreamAdapter : IDisposable
     }
 
     /// <summary>
+    /// Starts a span for a single gRPC-Web stream. The caller owns the returned activity and must dispose it
+    /// when the stream completes. Returns <c>null</c> when no listener is registered on
+    /// <see cref="BridgeActivitySource"/>, in which case no telemetry work is performed.
+    /// </summary>
+    /// <param name="streamId">The bridge-side identifier of the stream.</param>
+    /// <returns>The started stream span, or <c>null</c> when tracing is not listening.</returns>
+    public Activity? StartStreamActivity(string streamId)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrEmpty(streamId);
+
+        var activity = BridgeActivitySource.Source.StartActivity(BridgeActivitySource.GrpcStream, ActivityKind.Server);
+        activity?.SetTag(BridgeActivitySource.TagStreamId, streamId);
+        return activity;
+    }
+
+    /// <summary>
     /// Wraps raw protobuf bytes into a gRPC-Web data frame with the 5-byte length-prefixed header.
     /// </summary>
     /// <param name="payload">The raw protobuf message bytes.</param>
+    /// <param name="streamActivity">Optional stream span to record a frame event on. Ignored when <c>null</c>.</param>
     /// <returns>The framed gRPC-Web message including the 5-byte header.</returns>
     /// <exception cref="ProtocolException">Thrown when the payload exceeds the maximum frame size.</exception>
-    public byte[] FrameMessage(ReadOnlySpan<byte> payload)
+    public byte[] FrameMessage(ReadOnlySpan<byte> payload, Activity? streamActivity = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -60,6 +85,7 @@ public sealed class StreamAdapter : IDisposable
         payload.CopyTo(frame.AsSpan(GrpcFrameHeaderSize));
 
         _logger.LogDebug("Framed data message: {PayloadSize} bytes", payload.Length);
+        ObserveFrame(streamActivity, DirectionEncode, FrameTypeData, payload.Length, compressed: false);
         return frame;
     }
 
@@ -68,8 +94,12 @@ public sealed class StreamAdapter : IDisposable
     /// </summary>
     /// <param name="source">The source stream containing gRPC-Web framed data.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="streamActivity">Optional stream span to record a frame event on. Ignored when <c>null</c>.</param>
     /// <returns>The deframed message payload, or null if the stream ended or a trailer frame was received.</returns>
-    public async Task<byte[]?> DeframeMessageAsync(Stream source, CancellationToken cancellationToken = default)
+    public async Task<byte[]?> DeframeMessageAsync(
+        Stream source,
+        CancellationToken cancellationToken = default,
+        Activity? streamActivity = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(source);
@@ -94,9 +124,12 @@ public sealed class StreamAdapter : IDisposable
             throw new ProtocolException($"Invalid gRPC frame length: {length}");
         }
 
+        var compressed = (flags & CompressedFrameFlag) != 0;
+
         if ((flags & TrailerFrameFlag) != 0)
         {
             _logger.LogDebug("Received trailer frame, {Length} bytes", length);
+            ObserveFrame(streamActivity, DirectionDecode, FrameTypeTrailer, length, compressed);
             // Skip trailer content
             if (length > 0)
             {
@@ -114,6 +147,7 @@ public sealed class StreamAdapter : IDisposable
         }
 
         _logger.LogDebug("Deframed data message: {PayloadSize} bytes", length);
+        ObserveFrame(streamActivity, DirectionDecode, FrameTypeData, length, compressed);
         return payload;
     }
 
@@ -143,6 +177,34 @@ public sealed class StreamAdapter : IDisposable
     public void Dispose()
     {
         _disposed = true;
+    }
+
+    /// <summary>
+    /// Emits a Trace log line and a span event for one frame. Both paths are skipped entirely when
+    /// Trace is disabled and no stream span is recording, so the hot path pays only two checks.
+    /// </summary>
+    private void ObserveFrame(Activity? streamActivity, string direction, string frameType, int length, bool compressed)
+    {
+        if (_logger.IsEnabled(LogLevel.Trace))
+        {
+            _logger.LogTrace(
+                "Frame {Direction}: type={FrameType} length={FrameLength} compressed={FrameCompressed}",
+                direction, frameType, length, compressed);
+        }
+
+        if (streamActivity is null || !streamActivity.IsAllDataRequested)
+        {
+            return;
+        }
+
+        streamActivity.AddEvent(new ActivityEvent(
+            BridgeActivitySource.FrameEvent,
+            tags: new ActivityTagsCollection
+            {
+                { BridgeActivitySource.TagFrameType, frameType },
+                { BridgeActivitySource.TagFrameLength, length },
+                { BridgeActivitySource.TagFrameCompressed, compressed },
+            }));
     }
 
     private static void WriteBigEndianInt32(Span<byte> target, int value)

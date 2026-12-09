@@ -52,6 +52,13 @@ public static class BridgeActivitySource
     /// </summary>
     public const string Authentication = "grpc.bridge.auth";
 
+    // ─── Activity event names ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// Event name recorded on a stream span for every gRPC-Web frame encoded or decoded.
+    /// </summary>
+    public const string FrameEvent = "grpc.bridge.frame";
+
     // ─── Tag key constants ────────────────────────────────────────────────────
 
     /// <summary>
@@ -78,4 +85,20 @@ public static class BridgeActivitySource
     /// Tag indicating whether the operation used streaming.
     /// </summary>
     public const string TagStreaming = "bridge.streaming";
+    /// <summary>
+    /// Tag carrying the bridge-side identifier of a stream.
+    /// </summary>
+    public const string TagStreamId = "bridge.stream_id";
+    /// <summary>
+    /// Frame event tag: <c>data</c> or <c>trailer</c>.
+    /// </summary>
+    public const string TagFrameType = "bridge.frame.type";
+    /// <summary>
+    /// Frame event tag: payload length in bytes, excluding the 5-byte gRPC-Web header.
+    /// </summary>
+    public const string TagFrameLength = "bridge.frame.length";
+    /// <summary>
+    /// Frame event tag: whether the gRPC compressed-flag bit was set.
+    /// </summary>
+    public const string TagFrameCompressed = "bridge.frame.compressed";
 }
