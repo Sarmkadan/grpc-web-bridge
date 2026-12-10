@@ -133,20 +133,9 @@ public static class CryptographyUtility
         }
 
         const string chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        var key = new StringBuilder();
 
-        using (var rng = RandomNumberGenerator.Create())
-        {
-            var buffer = new byte[length];
-            rng.GetBytes(buffer);
-
-            foreach (var b in buffer)
-            {
-                key.Append(chars[b % chars.Length]);
-            }
-        }
-
-        return key.ToString();
+        // GetString samples uniformly from the alphabet (no modulo bias).
+        return RandomNumberGenerator.GetString(chars, length);
     }
 
     /// <summary>
@@ -182,6 +171,7 @@ public static class CryptographyUtility
 
     /// <summary>
     /// Encrypts a string using AES-256-GCM.
+    /// The 256-bit key is SHA-256 of the full UTF-8 key, so every character contributes.
     /// Returns Base64-encoded ciphertext with IV and authentication tag.
     /// </summary>
     public static string EncryptAes256(string plaintext, string key)
@@ -196,7 +186,7 @@ public static class CryptographyUtility
 
         try
         {
-            var keyBytes = Encoding.UTF8.GetBytes(key[..32]); // Use first 32 chars as 256-bit key
+            var keyBytes = DeriveAesKey(key);
             var plaintextBytes = Encoding.UTF8.GetBytes(plaintext);
             var iv = new byte[12]; // 96-bit IV for GCM
             var tag = new byte[16]; // 128-bit auth tag
@@ -228,6 +218,8 @@ public static class CryptographyUtility
 
     /// <summary>
     /// Decrypts an AES-256-GCM encrypted string.
+    /// Tries the current key derivation first. For ASCII keys it falls back to the legacy
+    /// derivation (first 32 characters) so ciphertext written by older versions still decrypts.
     /// </summary>
     public static string DecryptAes256(string ciphertext, string key)
     {
@@ -243,7 +235,6 @@ public static class CryptographyUtility
 
         try
         {
-            var keyBytes = Encoding.UTF8.GetBytes(key[..32]);
             var result = Convert.FromBase64String(ciphertext);
 
             const int ivLength = 12;
@@ -263,16 +254,45 @@ public static class CryptographyUtility
             Array.Copy(result, ivLength, encryptedData, 0, decryptedLength);
             Array.Copy(result, ivLength + decryptedLength, tag, 0, tagLength);
 
-            using (var cipher = new AesGcm(keyBytes))
+            try
             {
-                var plaintext = new byte[encryptedData.Length];
-                cipher.Decrypt(iv, encryptedData, tag, plaintext);
-                return Encoding.UTF8.GetString(plaintext);
+                return DecryptAesGcm(iv, encryptedData, tag, DeriveAesKey(key));
+            }
+            catch (CryptographicException) when (Ascii.IsValid(key))
+            {
+                // Legacy ciphertext: key bytes were the first 32 ASCII characters.
+                return DecryptAesGcm(iv, encryptedData, tag, DeriveLegacyAesKey(key));
             }
         }
         catch (Exception ex)
         {
             throw new InvalidOperationException("Decryption failed", ex);
+        }
+    }
+
+    /// <summary>
+    /// Derives a 256-bit AES key as SHA-256 of the full UTF-8 encoded key.
+    /// </summary>
+    private static byte[] DeriveAesKey(string key)
+    {
+        return SHA256.HashData(Encoding.UTF8.GetBytes(key));
+    }
+
+    /// <summary>
+    /// Legacy key derivation: the first 32 characters as UTF-8. Yields 32 bytes only for ASCII keys.
+    /// </summary>
+    private static byte[] DeriveLegacyAesKey(string key)
+    {
+        return Encoding.UTF8.GetBytes(key[..32]);
+    }
+
+    private static string DecryptAesGcm(byte[] iv, byte[] encryptedData, byte[] tag, byte[] keyBytes)
+    {
+        using (var cipher = new AesGcm(keyBytes))
+        {
+            var plaintext = new byte[encryptedData.Length];
+            cipher.Decrypt(iv, encryptedData, tag, plaintext);
+            return Encoding.UTF8.GetString(plaintext);
         }
     }
 
