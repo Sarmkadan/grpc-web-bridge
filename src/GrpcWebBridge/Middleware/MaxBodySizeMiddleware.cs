@@ -3,6 +3,7 @@ using System;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -54,6 +55,7 @@ public sealed class MaxBodySizeMiddleware
         _next = next ?? throw new ArgumentNullException(nameof(next));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+        _options.Validate();
     }
 
     /// <summary>
@@ -85,7 +87,32 @@ public sealed class MaxBodySizeMiddleware
             return;
         }
 
+        if (!contentLength.HasValue)
+        {
+            ApplyLimitWithoutContentLength(context);
+        }
+
         await _next(context);
+    }
+
+    /// <summary>
+    /// Enforces the limit for requests without a <c>Content-Length</c> header (for example
+    /// <c>Transfer-Encoding: chunked</c>). Prefers the server's
+    /// <see cref="IHttpMaxRequestBodySizeFeature"/>; if it is missing or read-only, wraps the
+    /// request body so reads past the limit fail with <c>413</c>.
+    /// </summary>
+    private void ApplyLimitWithoutContentLength(HttpContext context)
+    {
+        var limit = _options.MaxRequestBodySizeBytes;
+        var feature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+
+        if (feature is { IsReadOnly: false })
+        {
+            feature.MaxRequestBodySize = limit;
+            return;
+        }
+
+        context.Request.Body = new LimitedRequestBodyStream(context.Request.Body, limit);
     }
 }
 
