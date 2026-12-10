@@ -85,7 +85,9 @@ public sealed class RouteHeaderTransformMiddleware
         var path = context.Request.Path.Value ?? string.Empty;
         var applicableHooks = hooks
             .Where(h => string.IsNullOrEmpty(h.RoutePrefix) ||
-                        path.StartsWith(h.RoutePrefix, StringComparison.OrdinalIgnoreCase))
+                        context.Request.Path.StartsWithSegments(
+                            new PathString(h.RoutePrefix),
+                            StringComparison.OrdinalIgnoreCase))
             .ToList();
 
         if (applicableHooks.Count == 0)
@@ -108,6 +110,10 @@ public sealed class RouteHeaderTransformMiddleware
                     grpcMetadata,
                     context.RequestAborted);
             }
+            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+            {
+                // Client aborted the request; not a hook failure.
+            }
             catch (Exception ex)
             {
                 _logger.LogError(
@@ -117,8 +123,23 @@ public sealed class RouteHeaderTransformMiddleware
             }
         }
 
-        await _next(context);
+        // Response headers are read-only once the response has started, so the
+        // response transforms run from OnStarting, just before headers are flushed.
+        context.Response.OnStarting(() => TransformResponseHeadersAsync(context, applicableHooks, path));
 
+        await _next(context);
+    }
+
+    /// <summary>
+    /// Runs the response transform of each applicable hook against the outgoing response headers.
+    /// Invoked from the <c>OnStarting</c> callback registered in <see cref="InvokeAsync"/>, so headers are still mutable.
+    /// A failing hook is logged and does not prevent the remaining hooks from running.
+    /// </summary>
+    private async Task TransformResponseHeadersAsync(
+        HttpContext context,
+        IReadOnlyList<IRouteHeaderTransformHook> applicableHooks,
+        string path)
+    {
         foreach (var hook in applicableHooks)
         {
             try
@@ -126,6 +147,10 @@ public sealed class RouteHeaderTransformMiddleware
                 await hook.TransformResponseAsync(
                     context.Response.Headers,
                     context.RequestAborted);
+            }
+            catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+            {
+                // Client aborted the request; not a hook failure.
             }
             catch (Exception ex)
             {
