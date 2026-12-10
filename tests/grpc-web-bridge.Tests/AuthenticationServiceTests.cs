@@ -4,11 +4,16 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using System.Security.Cryptography;
 using FluentAssertions;
 using GrpcWebBridge.Domain;
 using GrpcWebBridge.Domain.Exceptions;
 using GrpcWebBridge.Services;
+using GrpcWebBridge.Utilities;
 using Microsoft.Extensions.Logging;
+using Microsoft.IdentityModel.Tokens;
 using NSubstitute;
 using Xunit;
 
@@ -162,5 +167,113 @@ public sealed class AuthenticationServiceTests
 
         // Assert
         token.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Tests that a bearer token carrying a standard JWT role claim grants that role.
+    /// </summary>
+    /// <param name="claimType">The JWT claim type carrying the role.</param>
+    /// <returns>No return value.</returns>
+    [Theory]
+    [InlineData("role")]
+    [InlineData("roles")]
+    [InlineData(ClaimTypes.Role)]
+    public void AuthorizeRole_WithBearerTokenRoleClaim_ReturnsTrue(string claimType)
+    {
+        // Arrange
+        var token = CreateSignedToken(new Claim(claimType, "admin"));
+        var context = _service.AuthenticateBearer(token, "user-7");
+
+        // Act
+        var result = _service.AuthorizeRole(context, "admin");
+
+        // Assert
+        result.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Tests that a cached context past its expiration is not returned and is evicted.
+    /// </summary>
+    /// <returns>No return value.</returns>
+    [Fact]
+    public void GetCachedContext_WhenCachedContextExpired_ReturnsNull()
+    {
+        // Arrange
+        var context = _service.AuthenticateCustom("svc-account", new Dictionary<string, string> { ["tenant_id"] = "acme" });
+        context.ExpiresAt = DateTime.UtcNow.AddMinutes(-1);
+
+        // Act
+        var cached = _service.GetCachedContext(context.Id);
+
+        // Assert
+        cached.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Tests that a cached context that has not expired is still returned.
+    /// </summary>
+    /// <returns>No return value.</returns>
+    [Fact]
+    public void GetCachedContext_WhenCachedContextActive_ReturnsContext()
+    {
+        // Arrange
+        var context = _service.AuthenticateCustom("svc-account", new Dictionary<string, string> { ["tenant_id"] = "acme" });
+
+        // Act
+        var cached = _service.GetCachedContext(context.Id);
+
+        // Assert
+        cached.Should().BeSameAs(context);
+    }
+
+    /// <summary>
+    /// Tests that the raw API key never appears in any log message.
+    /// </summary>
+    /// <returns>No return value.</returns>
+    [Fact]
+    public void AuthenticateApiKey_LogMessages_DoNotContainRawKey()
+    {
+        // Arrange
+        const string apiKey = "sk-test-log-capture-key";
+        var logger = new CapturingLogger();
+        var service = new AuthenticationService(logger);
+
+        // Act
+        service.AuthenticateApiKey(apiKey, "user-42");
+
+        // Assert
+        logger.Messages.Should().NotBeEmpty();
+        var fingerprint = CryptographyUtility.ComputeSha256(apiKey)[..12];
+        logger.Messages.Should().NotContain(message => message.Contains(apiKey, StringComparison.Ordinal));
+        logger.Messages.Should().Contain(message => message.Contains(fingerprint, StringComparison.Ordinal));
+    }
+
+    private static string CreateSignedToken(params Claim[] claims)
+    {
+        var key = new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(32));
+        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+        var token = new JwtSecurityToken(
+            issuer: null,
+            audience: null,
+            claims: claims,
+            notBefore: null,
+            expires: DateTime.UtcNow.AddHours(1),
+            signingCredentials: credentials);
+
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+
+    private sealed class CapturingLogger : ILogger<AuthenticationService>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Messages.Add(formatter(state, exception));
+        }
     }
 }

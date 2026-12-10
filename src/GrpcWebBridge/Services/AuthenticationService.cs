@@ -11,6 +11,7 @@ using System.Security.Claims;
 using GrpcWebBridge.Domain;
 using GrpcWebBridge.Domain.Exceptions;
 using GrpcWebBridge.Domain.Models;
+using GrpcWebBridge.Utilities;
 using Microsoft.Extensions.Logging;
 
 namespace GrpcWebBridge.Services;
@@ -20,6 +21,10 @@ namespace GrpcWebBridge.Services;
 /// </summary>
 public sealed class AuthenticationService
 {
+    private const int MaxCachedContexts = 10_000;
+    private const int ContextCacheTrimTarget = MaxCachedContexts * 3 / 4;
+    private const int ApiKeyFingerprintLength = 12;
+
     private readonly ILogger<AuthenticationService> _logger;
     private readonly ConcurrentDictionary<string, AuthenticationContext> _contextCache = new();
 
@@ -72,7 +77,7 @@ public sealed class AuthenticationService
             // Extract claims
             foreach (var claim in jwtToken.Claims)
             {
-                if (claim.Type == ClaimTypes.Role)
+                if (claim.Type is ClaimTypes.Role or "role" or "roles")
                 {
                     context.AddRole(claim.Value);
                 }
@@ -119,7 +124,8 @@ public sealed class AuthenticationService
             throw new GrpcWebBridgeException("User ID cannot be empty", "INVALID_USER_ID");
         }
 
-        _logger.LogInformation("AuthenticateApiKey called with {ApiKey} and {UserId}", apiKey, userId);
+        var apiKeyFingerprint = CryptographyUtility.ComputeSha256(apiKey)[..ApiKeyFingerprintLength];
+        _logger.LogInformation("AuthenticateApiKey called with key fingerprint {ApiKeyFingerprint} and {UserId}", apiKeyFingerprint, userId);
 
         var context = new AuthenticationContext(userId, AuthenticationScheme.ApiKey, apiKey);
         context.SetExpiration(Constants.Authentication.JwtExpirationMinutes);
@@ -219,14 +225,63 @@ public sealed class AuthenticationService
     /// <summary>
     /// Retrieves cached context by ID
     /// </summary>
-    public AuthenticationContext? GetCachedContext(string contextId) =>
-        _contextCache.TryGetValue(contextId, out var context) ? context : null;
+    public AuthenticationContext? GetCachedContext(string contextId)
+    {
+        if (!_contextCache.TryGetValue(contextId, out var context))
+        {
+            return null;
+        }
+
+        if (!context.IsExpired)
+        {
+            return context;
+        }
+
+        _contextCache.TryRemove(new KeyValuePair<string, AuthenticationContext>(contextId, context));
+        return null;
+    }
 
     /// <summary>
-    /// Caches an authentication context
+    /// Caches an authentication context, pruning expired and excess entries when the cache grows past its bound
     /// </summary>
-    private void CacheContext(AuthenticationContext context) =>
+    private void CacheContext(AuthenticationContext context)
+    {
         _contextCache[context.Id] = context;
+
+        if (_contextCache.Count > MaxCachedContexts)
+        {
+            PruneContextCache();
+        }
+    }
+
+    /// <summary>
+    /// Removes expired contexts, then the oldest remaining contexts until the cache is at or below the trim target
+    /// </summary>
+    private void PruneContextCache()
+    {
+        foreach (var entry in _contextCache.ToArray())
+        {
+            if (entry.Value.IsExpired)
+            {
+                _contextCache.TryRemove(entry);
+            }
+        }
+
+        if (_contextCache.Count <= ContextCacheTrimTarget)
+        {
+            return;
+        }
+
+        var oldest = _contextCache.Values
+            .OrderBy(context => context.AuthenticatedAt)
+            .Take(_contextCache.Count - ContextCacheTrimTarget)
+            .ToArray();
+
+        foreach (var context in oldest)
+        {
+            _contextCache.TryRemove(new KeyValuePair<string, AuthenticationContext>(context.Id, context));
+        }
+    }
 
     /// <summary>
     /// Creates a response for authentication failure
