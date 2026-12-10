@@ -882,11 +882,60 @@ public sealed class AuthenticationFailedEvent : EventBase
     public string? ClientIp { get; set; }
 
     /// <summary>
+    /// Gets or sets the SHA256 hash of the authentication token (first 16 characters).
+    /// This is a redacted representation - the raw token is never stored.
+    /// </summary>
+    public string? TokenHash { get; set; }
+
+    /// <summary>
+    /// Creates an <see cref="AuthenticationFailedEvent"/> with a redacted token hash.
+    /// The raw token is hashed using SHA256 and only the first 16 characters of the hash are stored.
+    /// </summary>
+    /// <param name="failureReason">The reason for authentication failure.</param>
+    /// <param name="clientIp">The client IP address.</param>
+    /// <param name="rawToken">The raw authentication token (will be hashed and truncated, never stored in plain text).</param>
+    /// <returns>A new <see cref="AuthenticationFailedEvent"/> instance with the token redacted.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="failureReason"/> is <see langword="null"/>.</exception>
+    public static AuthenticationFailedEvent Create(string failureReason, string? clientIp, string? rawToken)
+    {
+        ArgumentNullException.ThrowIfNull(failureReason);
+
+        var tokenHash = rawToken is not null
+            ? ComputeTokenHash(rawToken)
+            : null;
+
+        return new AuthenticationFailedEvent
+        {
+            FailureReason = failureReason,
+            ClientIp = clientIp,
+            TokenHash = tokenHash
+        };
+    }
+
+    /// <summary>
+    /// Computes a truncated SHA256 hash of the token for safe logging.
+    /// </summary>
+    /// <param name="token">The raw token to hash.</param>
+    /// <returns>The first 16 characters of the SHA256 hash, or <see langword="null"/> if token is null/empty.</returns>
+    private static string? ComputeTokenHash(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return null;
+        }
+
+        using var sha256 = System.Security.Cryptography.SHA256.Create();
+        var hashBytes = sha256.ComputeHash(System.Text.Encoding.UTF8.GetBytes(token));
+        var fullHash = System.Convert.ToHexString(hashBytes);
+        return fullHash[..16]; // First 16 chars (64 bits) for identification without exposing full hash
+    }
+
+    /// <summary>
     /// Returns a string representation of the authentication failed event.
     /// </summary>
-    /// <returns>A string containing FailureReason and ClientIp.</returns>
+    /// <returns>A string containing FailureReason, ClientIp, and TokenHash (redacted).</returns>
     public override string ToString()
     {
-        return $"AuthenticationFailedEvent: FailureReason: {FailureReason}, ClientIp: {ClientIp}";
+        return $"AuthenticationFailedEvent: FailureReason: {FailureReason}, ClientIp: {ClientIp}, TokenHash: {TokenHash ?? "none"}";
     }
 }

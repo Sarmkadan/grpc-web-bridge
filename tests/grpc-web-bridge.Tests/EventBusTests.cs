@@ -1418,4 +1418,198 @@ public sealed class EventBusTests : IDisposable
     }
 
     #endregion
+
+    #region AuthenticationFailedEvent Redaction Tests
+
+    /// <summary>
+    /// Verifies that AuthenticationFailedEvent.Create redacts the raw token and stores only a hash.
+    /// </summary>
+    [Fact]
+    public void AuthenticationFailedEvent_Create_WithRawToken_StoresOnlyHash()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Create_WithRawToken_StoresOnlyHash));
+        // Arrange
+        const string rawToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        const string failureReason = "InvalidToken";
+        const string clientIp = "192.168.1.100";
+
+        // Act
+        var @event = AuthenticationFailedEvent.Create(failureReason, clientIp, rawToken);
+
+        // Assert
+        @event.Should().NotBeNull();
+        @event.FailureReason.Should().Be(failureReason);
+        @event.ClientIp.Should().Be(clientIp);
+        @event.TokenHash.Should().NotBeNullOrEmpty("because a token hash should be generated");
+        @event.TokenHash.Should().NotBe(rawToken, "because the raw token should never be stored");
+        @event.TokenHash.Should().HaveLength(16, "because the hash should be truncated to 16 characters");
+        @event.TokenHash.Should().MatchRegex("^[A-F0-9]{16}$", "because the hash should be uppercase hexadecimal");
+
+        // Verify ToString doesn't contain raw token
+        var toString = @event.ToString();
+        toString.Should().NotContain(rawToken, "because ToString should never expose the raw token");
+        toString.Should().Contain(@event.TokenHash!, "because ToString should include the redacted hash");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Create_WithRawToken_StoresOnlyHash));
+    }
+
+    /// <summary>
+    /// Verifies that AuthenticationFailedEvent.Create with null token stores null TokenHash.
+    /// </summary>
+    [Fact]
+    public void AuthenticationFailedEvent_Create_WithNullToken_StoresNullHash()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Create_WithNullToken_StoresNullHash));
+        // Arrange
+        const string failureReason = "MissingToken";
+        const string clientIp = "192.168.1.100";
+
+        // Act
+        var @event = AuthenticationFailedEvent.Create(failureReason, clientIp, null);
+
+        // Assert
+        @event.Should().NotBeNull();
+        @event.FailureReason.Should().Be(failureReason);
+        @event.ClientIp.Should().Be(clientIp);
+        @event.TokenHash.Should().BeNull("because no token was provided");
+
+        var toString = @event.ToString();
+        toString.Should().Contain("TokenHash: none", "because ToString should indicate no token hash");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Create_WithNullToken_StoresNullHash));
+    }
+
+    /// <summary>
+    /// Verifies that AuthenticationFailedEvent.Create with empty token stores null TokenHash.
+    /// </summary>
+    [Fact]
+    public void AuthenticationFailedEvent_Create_WithEmptyToken_StoresNullHash()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Create_WithEmptyToken_StoresNullHash));
+        // Arrange
+        const string failureReason = "EmptyToken";
+        const string clientIp = "192.168.1.100";
+
+        // Act
+        var @event = AuthenticationFailedEvent.Create(failureReason, clientIp, string.Empty);
+
+        // Assert
+        @event.Should().NotBeNull();
+        @event.TokenHash.Should().BeNull("because empty token should result in null hash");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Create_WithEmptyToken_StoresNullHash));
+    }
+
+    /// <summary>
+    /// Verifies that AuthenticationFailedEvent.Create throws ArgumentNullException when failureReason is null.
+    /// </summary>
+    [Fact]
+    public void AuthenticationFailedEvent_Create_WithNullFailureReason_ThrowsArgumentNullException()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Create_WithNullFailureReason_ThrowsArgumentNullException));
+        // Arrange
+        const string clientIp = "192.168.1.100";
+        const string rawToken = "some-token";
+
+        // Act
+        Action act = () => AuthenticationFailedEvent.Create(null!, clientIp, rawToken);
+
+        // Assert
+        act.Should().Throw<ArgumentNullException>("because failureReason cannot be null");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Create_WithNullFailureReason_ThrowsArgumentNullException));
+    }
+
+    /// <summary>
+    /// Verifies that AuthenticationFailedEvent.ToString and EventRecord serialization never contain raw token.
+    /// </summary>
+    [Fact]
+    public async Task AuthenticationFailedEvent_Published_EventRecordNeverContainsRawToken()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Published_EventRecordNeverContainsRawToken));
+        // Arrange
+        const string rawToken = "super-secret-token-that-should-never-appear-in-logs";
+        const string failureReason = "InvalidSignature";
+        const string clientIp = "10.0.0.1";
+
+        var @event = AuthenticationFailedEvent.Create(failureReason, clientIp, rawToken);
+
+        // Subscribe to capture the event
+        AuthenticationFailedEvent? capturedEvent = null;
+        void Handler(AuthenticationFailedEvent e) => capturedEvent = e;
+        _eventBus.Subscribe<AuthenticationFailedEvent>(Handler);
+
+        // Act
+        await _eventBus.PublishAsync(@event);
+
+        // Assert
+        capturedEvent.Should().NotBeNull();
+        capturedEvent!.TokenHash.Should().NotBeNullOrEmpty();
+        capturedEvent.TokenHash.Should().NotBe(rawToken, "because the raw token should never be stored in the event");
+
+        // Check EventRecord in history
+        var history = _eventBus.GetEventHistory("AuthenticationFailedEvent");
+        history.Should().HaveCount(1);
+        var record = history[0];
+        record.Data.Should().BeOfType<AuthenticationFailedEvent>();
+        var recordedEvent = (AuthenticationFailedEvent)record.Data!;
+        recordedEvent.TokenHash.Should().NotBe(rawToken, "because the EventRecord should never contain the raw token");
+
+        // Verify ToString doesn't leak the token
+        var toString = recordedEvent.ToString();
+        toString.Should().NotContain(rawToken, "because ToString should never expose the raw token");
+        toString.Should().Contain(recordedEvent.TokenHash!, "because ToString should include the redacted hash");
+
+        // Verify JSON serialization doesn't leak the token
+        var json = _eventBus.GetEventHistoryJson();
+        json.Should().NotContain(rawToken, "because JSON serialization should never expose the raw token");
+        json.Should().Contain(recordedEvent.TokenHash!, "because JSON should include the redacted hash");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Published_EventRecordNeverContainsRawToken));
+    }
+
+    /// <summary>
+    /// Verifies that the same token always produces the same hash (deterministic).
+    /// </summary>
+    [Fact]
+    public void AuthenticationFailedEvent_Create_SameTokenProducesSameHash()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Create_SameTokenProducesSameHash));
+        // Arrange
+        const string rawToken = "consistent-token-for-testing";
+        const string failureReason = "Test";
+        const string clientIp = "127.0.0.1";
+
+        // Act
+        var event1 = AuthenticationFailedEvent.Create(failureReason, clientIp, rawToken);
+        var event2 = AuthenticationFailedEvent.Create(failureReason, clientIp, rawToken);
+
+        // Assert
+        event1.TokenHash.Should().Be(event2.TokenHash, "because the same token should always produce the same hash");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Create_SameTokenProducesSameHash));
+    }
+
+    /// <summary>
+    /// Verifies that different tokens produce different hashes.
+    /// </summary>
+    [Fact]
+    public void AuthenticationFailedEvent_Create_DifferentTokensProduceDifferentHashes()
+    {
+        _mockLogger.LogInformation("Starting test {TestName}", nameof(AuthenticationFailedEvent_Create_DifferentTokensProduceDifferentHashes));
+        // Arrange
+        const string failureReason = "Test";
+        const string clientIp = "127.0.0.1";
+
+        // Act
+        var event1 = AuthenticationFailedEvent.Create(failureReason, clientIp, "token-one");
+        var event2 = AuthenticationFailedEvent.Create(failureReason, clientIp, "token-two");
+
+        // Assert
+        event1.TokenHash.Should().NotBe(event2.TokenHash, "because different tokens should produce different hashes");
+
+        _mockLogger.LogInformation("Finished test {TestName}", nameof(AuthenticationFailedEvent_Create_DifferentTokensProduceDifferentHashes));
+    }
+
+    #endregion
 }
