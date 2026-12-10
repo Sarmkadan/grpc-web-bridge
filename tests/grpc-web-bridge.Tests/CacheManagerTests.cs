@@ -101,6 +101,27 @@ public sealed class CacheManagerTests : IDisposable
         act.Should().Throw<ArgumentException>();
     }
 
+    /// <summary>
+    /// Tests that concurrent TryGet calls on the same entry record every hit without losing increments.
+    /// </summary>
+    [Fact]
+    public void TryGet_ConcurrentCalls_CountsEveryHit()
+    {
+        const int threads = 8;
+        const int hitsPerThread = 5000;
+        _cache.Set("hot-key", 42);
+
+        Parallel.For(0, threads, _ =>
+        {
+            for (var i = 0; i < hitsPerThread; i++)
+            {
+                _cache.TryGet<int>("hot-key", out _);
+            }
+        });
+
+        _cache.GetStatistics().TotalHits.Should().Be(threads * hitsPerThread);
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // TTL / Expiry
     // ─────────────────────────────────────────────────────────────────────
@@ -283,6 +304,24 @@ public sealed class CacheManagerTests : IDisposable
 
         count.Should().Be(0);
         _cache.Contains("item").Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Tests that RemovePattern anchors the pattern to the whole key, so keys that merely contain the prefix are kept.
+    /// </summary>
+    [Fact]
+    public void RemovePattern_WithWildcard_RemovesOnlyKeysThatStartWithPrefix()
+    {
+        _cache.Set("user:1", "Alice");
+        _cache.Set("user:2", "Bob");
+        _cache.Set("olduser:1", "Carol");
+        _cache.Set("xuser:42", "Dave");
+
+        var count = _cache.RemovePattern("user:*");
+
+        count.Should().Be(2);
+        _cache.Contains("olduser:1").Should().BeTrue();
+        _cache.Contains("xuser:42").Should().BeTrue();
     }
 
     // ─────────────────────────────────────────────────────────────────────

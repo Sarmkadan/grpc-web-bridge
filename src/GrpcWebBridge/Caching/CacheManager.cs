@@ -20,6 +20,11 @@ public class CacheManager : IDisposable
     /// </summary>
     public const int DefaultCleanupIntervalMinutes = 1;
 
+    /// <summary>
+    /// Upper bound for evaluating a key pattern in <see cref="RemovePattern"/>; guards against pathological backtracking.
+    /// </summary>
+    private static readonly TimeSpan PatternMatchTimeout = TimeSpan.FromSeconds(1);
+
     private readonly ConcurrentDictionary<string, CacheEntry> _cache;
     private readonly Timer _cleanupTimer;
     private readonly ILogger<CacheManager> _logger;
@@ -74,7 +79,7 @@ public class CacheManager : IDisposable
         _cache.AddOrUpdate(key, entry, (_, _) => entry);
 
         _logger.LogDebug("Cache entry set: Key={Key}, TTL={Ttl}ms", key, ttl.TotalMilliseconds);
-        _logger.LogInformation("Set cache entry: {Key}", key);
+        _logger.LogDebug("Set cache entry: {Key}", key);
     }
 
     /// <summary>
@@ -92,20 +97,20 @@ public class CacheManager : IDisposable
         if (!_cache.TryGetValue(key, out var entry))
         {
             _logger.LogDebug("Cache miss: Key={Key}", key);
-            _logger.LogWarning("Cache miss triggered fallback: {Key}", key);
+            _logger.LogDebug("Cache miss triggered fallback: {Key}", key);
             return false;
         }
 
-        // Check if entry has expired
+        // Check if entry has expired; remove only this instance in case a fresh value was stored meanwhile
         if (DateTime.UtcNow > entry.ExpiresAt)
         {
-            _cache.TryRemove(key, out _);
+            _cache.TryRemove(new KeyValuePair<string, CacheEntry>(key, entry));
             _logger.LogDebug("Cache entry expired: Key={Key}", key);
             return false;
         }
 
         // Update hit count
-        entry.HitCount++;
+        entry.IncrementHitCount();
         entry.LastAccessedAt = DateTime.UtcNow;
 
         value = (T?)entry.Value;
@@ -168,8 +173,9 @@ public class CacheManager : IDisposable
     public int RemovePattern(string pattern)
     {
         var regex = new System.Text.RegularExpressions.Regex(
-            System.Text.RegularExpressions.Regex.Escape(pattern).Replace("\\*", ".*"),
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            "^" + System.Text.RegularExpressions.Regex.Escape(pattern).Replace("\\*", ".*") + "$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+            PatternMatchTimeout);
 
         var keysToRemove = _cache.Keys.Where(k => regex.IsMatch(k)).ToList();
 
@@ -228,7 +234,7 @@ public class CacheManager : IDisposable
 
         if (DateTime.UtcNow > entry.ExpiresAt)
         {
-            _cache.TryRemove(key, out _);
+            _cache.TryRemove(new KeyValuePair<string, CacheEntry>(key, entry));
             return false;
         }
 
@@ -357,10 +363,21 @@ public sealed class CacheEntry
     /// </summary>
     public DateTime? LastAccessedAt { get; set; }
 
+    private long _hitCount;
+
     /// <summary>
     /// The number of times the entry has been accessed.
     /// </summary>
-    public long HitCount { get; set; }
+    public long HitCount
+    {
+        get => Interlocked.Read(ref _hitCount);
+        set => Interlocked.Exchange(ref _hitCount, value);
+    }
+
+    /// <summary>
+    /// Atomically increments <see cref="HitCount"/> and returns the new value.
+    /// </summary>
+    internal long IncrementHitCount() => Interlocked.Increment(ref _hitCount);
 
     public override string ToString() => $"CacheEntry {{ Value = {Value}, ExpiresAt = {ExpiresAt}, CreatedAt = {CreatedAt}, LastAccessedAt = {LastAccessedAt}, HitCount = {HitCount} }}";
 }
