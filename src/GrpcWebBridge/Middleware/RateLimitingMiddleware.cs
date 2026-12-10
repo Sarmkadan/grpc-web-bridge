@@ -20,6 +20,7 @@ public sealed partial class RateLimitingMiddleware : IDisposable
     private readonly ILogger<RateLimitingMiddleware> _logger;
     private readonly RateLimitingOptions _options;
     private readonly ConcurrentDictionary<string, ClientRateLimit> _clientLimits;
+    private readonly IPNetwork[] _trustedProxies;
     private readonly Timer _cleanupTimer;
 
     /// <summary>
@@ -35,6 +36,7 @@ public sealed partial class RateLimitingMiddleware : IDisposable
         _logger = logger;
         _options = options;
         _clientLimits = new ConcurrentDictionary<string, ClientRateLimit>();
+        _trustedProxies = ParseTrustedProxies(options.TrustedProxies);
 
         // Periodically clean up old entries to prevent memory leaks
         _cleanupTimer = new Timer(CleanupOldEntries, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
@@ -119,16 +121,87 @@ public sealed partial class RateLimitingMiddleware : IDisposable
 
     /// <summary>
     /// Extracts the client's IP address from the request.
-    /// Handles X-Forwarded-For headers for requests behind proxies.
+    /// X-Forwarded-For is read only when <see cref="RateLimitingOptions.TrustForwardedHeaders"/> is enabled
+    /// and the connection's remote address is a trusted proxy. The client is the right-most entry that is
+    /// not a trusted proxy; if the header is malformed, the remote address is used.
     /// </summary>
-    private static string GetClientIpAddress(HttpContext context)
+    private string GetClientIpAddress(HttpContext context)
     {
-        if (context.Request.Headers.TryGetValue("X-Forwarded-For", out var xForwardedFor))
+        var remoteAddress = context.Connection.RemoteIpAddress;
+        if (remoteAddress == null)
         {
-            return xForwardedFor.ToString().Split(',')[0].Trim();
+            return "unknown";
         }
 
-        return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        if (!_options.TrustForwardedHeaders || !IsTrustedProxy(remoteAddress)
+            || !context.Request.Headers.TryGetValue("X-Forwarded-For", out var xForwardedFor))
+        {
+            return remoteAddress.ToString();
+        }
+
+        // Each proxy appends the address it received the request from, so walk the chain from the right
+        // and stop at the first hop that is not one of our proxies.
+        var hops = xForwardedFor.ToString().Split(',');
+        IPAddress? leftmost = null;
+        for (var i = hops.Length - 1; i >= 0; i--)
+        {
+            if (!IPAddress.TryParse(hops[i].Trim(), out var hop))
+            {
+                return remoteAddress.ToString();
+            }
+
+            hop = NormalizeAddress(hop);
+            leftmost = hop;
+            if (!IsTrustedProxy(hop))
+            {
+                return hop.ToString();
+            }
+        }
+
+        return leftmost?.ToString() ?? remoteAddress.ToString();
+    }
+
+    /// <summary>
+    /// Determines whether the address belongs to one of the configured trusted proxy networks.
+    /// </summary>
+    private bool IsTrustedProxy(IPAddress address)
+    {
+        var normalized = NormalizeAddress(address);
+        return _trustedProxies.Any(network => network.Contains(normalized));
+    }
+
+    /// <summary>
+    /// Converts IPv4-mapped IPv6 addresses (for example <c>::ffff:10.0.0.1</c>) to IPv4 so they match IPv4 ranges.
+    /// </summary>
+    private static IPAddress NormalizeAddress(IPAddress address)
+    {
+        return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+    }
+
+    /// <summary>
+    /// Parses trusted proxy entries given as IP addresses or CIDR ranges.
+    /// </summary>
+    /// <exception cref="ArgumentException">Thrown when an entry is null or not a valid IP address or CIDR range.</exception>
+    private static IPNetwork[] ParseTrustedProxies(IReadOnlyList<string> entries)
+    {
+        var networks = new IPNetwork[entries.Count];
+        for (var i = 0; i < entries.Count; i++)
+        {
+            if (IPAddress.TryParse(entries[i], out var address))
+            {
+                address = NormalizeAddress(address);
+                var prefixLength = address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? 128 : 32;
+                networks[i] = new IPNetwork(address, prefixLength);
+            }
+            else if (!IPNetwork.TryParse(entries[i], out networks[i]!))
+            {
+                throw new ArgumentException(
+                    $"Invalid trusted proxy entry '{entries[i]}'. Expected an IP address or CIDR range.",
+                    nameof(entries));
+            }
+        }
+
+        return networks;
     }
 
     /// <summary>
@@ -311,6 +384,19 @@ public sealed class RateLimitingOptions
     /// Gets or sets the request paths that are exempt from rate limiting.
     /// </summary>
     public IReadOnlyList<string> ExemptPaths { get; set; } = new[] { "/health", "/swagger" };
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the X-Forwarded-For header identifies the client. It is read only
+    /// when the connection's remote address matches <see cref="TrustedProxies"/>; otherwise the remote address is used.
+    /// </summary>
+    public bool TrustForwardedHeaders { get; set; } = false;
+
+    /// <summary>
+    /// Gets or sets the proxy IP addresses or CIDR ranges (for example <c>10.0.0.0/8</c> or <c>::1</c>) whose
+    /// X-Forwarded-For header is trusted. An invalid entry causes the middleware constructor to throw
+    /// <see cref="ArgumentException"/>.
+    /// </summary>
+    public IReadOnlyList<string> TrustedProxies { get; set; } = Array.Empty<string>();
 
     /// <inheritdoc/>
     public override string ToString()

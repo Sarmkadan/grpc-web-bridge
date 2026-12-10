@@ -64,7 +64,9 @@ public static class RateLimitingOptionsExtensions
             RetryAfterSeconds = options.RetryAfterSeconds,
             EnableGlobalLimit = options.EnableGlobalLimit,
             GlobalRequestsPerSecond = options.GlobalRequestsPerSecond,
-            ExemptPaths = options.ExemptPaths.ToArray()
+            ExemptPaths = options.ExemptPaths.ToArray(),
+            TrustForwardedHeaders = options.TrustForwardedHeaders,
+            TrustedProxies = options.TrustedProxies.ToArray()
         };
     }
 }
