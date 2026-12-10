@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using GrpcWebBridge.Domain.Exceptions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -76,11 +77,22 @@ public sealed class CorsHandler
     /// <param name="next">The next middleware in the pipeline.</param>
     /// <param name="logger">The logger for recording CORS decisions.</param>
     /// <param name="options">The CORS configuration options.</param>
+    /// <exception cref="ConfigurationException">
+    /// Thrown when <see cref="CorsHandlerOptions.AllowedOrigins"/> contains "*" and
+    /// <see cref="CorsHandlerOptions.AllowCredentials"/> is true. Browsers reject that combination.
+    /// </exception>
     public CorsHandler(RequestDelegate next, ILogger<CorsHandler> logger, IOptions<CorsHandlerOptions> options)
     {
         _next = next;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+
+        if (_options.AllowCredentials && _options.AllowedOrigins.Contains("*"))
+        {
+            throw new ConfigurationException(
+                "CORS AllowedOrigins containing \"*\" cannot be combined with AllowCredentials=true. " +
+                "List explicit origins when credentials are allowed.");
+        }
     }
 
     /// <summary>
@@ -128,11 +140,16 @@ public sealed class CorsHandler
 
     private void ApplyCorsHeaders(HttpResponse response, string origin)
     {
-        var effectiveOrigin = _options.AllowedOrigins.Contains("*") && !_options.AllowCredentials
-            ? "*"
-            : origin;
+        var useWildcard = _options.AllowedOrigins.Contains("*") && !_options.AllowCredentials;
+        var effectiveOrigin = useWildcard ? "*" : origin;
 
         response.Headers["Access-Control-Allow-Origin"] = effectiveOrigin;
+
+        if (!useWildcard && !response.Headers.Vary.Any(v => string.Equals(v, "Origin", StringComparison.OrdinalIgnoreCase)))
+        {
+            response.Headers.Append("Vary", "Origin");
+        }
+
         response.Headers["Access-Control-Allow-Methods"] = string.Join(", ", _options.AllowedMethods);
         response.Headers["Access-Control-Allow-Headers"] = string.Join(", ", _options.AllowedHeaders);
         response.Headers["Access-Control-Expose-Headers"] = string.Join(", ", _options.ExposedHeaders);
