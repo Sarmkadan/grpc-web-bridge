@@ -17,6 +17,8 @@ namespace GrpcWebBridge.Middleware;
 /// </summary>
 public sealed class ErrorHandlingMiddleware
 {
+    private static readonly JsonSerializerOptions ErrorResponseJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
     private readonly RequestDelegate _next;
     private readonly ILogger<ErrorHandlingMiddleware> _logger;
 
@@ -38,6 +40,10 @@ public sealed class ErrorHandlingMiddleware
     /// <summary>
     /// Processes the current HTTP request, converting any unhandled exception into an error response.
     /// </summary>
+    /// <remarks>
+    /// If the client aborted the request, the exception is swallowed without writing a body.
+    /// If the response has already started, no error body can be written, so the exception is logged and rethrown.
+    /// </remarks>
     /// <param name="context">The HTTP context of the current request.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="context"/> is <see langword="null"/>.</exception>
@@ -45,14 +51,24 @@ public sealed class ErrorHandlingMiddleware
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        _logger.LogInformation("Processing {Method} {Path}", context.Request.Method, context.Request.Path);
+        _logger.LogDebug("Processing {Method} {Path}", context.Request.Method, context.Request.Path);
         try
         {
             await _next(context);
-            _logger.LogInformation("Finished processing {Method} {Path}", context.Request.Method, context.Request.Path);
+            _logger.LogDebug("Finished processing {Method} {Path}", context.Request.Method, context.Request.Path);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException && context.RequestAborted.IsCancellationRequested)
+        {
+            _logger.LogDebug("Client aborted {Method} {Path}", context.Request.Method, context.Request.Path);
         }
         catch (Exception ex)
         {
+            if (context.Response.HasStarted)
+            {
+                _logger.LogError(ex, "Unhandled exception after response started");
+                throw;
+            }
+
             _logger.LogError(ex, "Unhandled exception in request pipeline");
             await HandleExceptionAsync(context, ex);
         }
@@ -101,7 +117,7 @@ public sealed class ErrorHandlingMiddleware
             response.Details = problemDetails.Extensions;
         }
 
-        return context.Response.WriteAsJsonAsync(response, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        return context.Response.WriteAsJsonAsync(response, ErrorResponseJsonOptions);
     }
 }
 

@@ -10,6 +10,7 @@ using FluentAssertions;
 using GrpcWebBridge.Domain.Exceptions;
 using GrpcWebBridge.Middleware;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -293,5 +294,87 @@ public sealed class ErrorHandlingMiddlewareTests
         await middleware.InvokeAsync(context);
 
         context.Response.ContentType.Should().Contain("application/json");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Response already started / client abort
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Response feature that reports the response as already started, as happens after the first flush.
+    /// </summary>
+    private sealed class StartedResponseFeature : IHttpResponseFeature
+    {
+        public int StatusCode { get; set; } = StatusCodes.Status200OK;
+
+        public string? ReasonPhrase { get; set; }
+
+        public IHeaderDictionary Headers { get; set; } = new HeaderDictionary();
+
+        public Stream Body { get; set; } = new MemoryStream();
+
+        public bool HasStarted => true;
+
+        public void OnStarting(Func<object, Task> callback, object state)
+        {
+        }
+
+        public void OnCompleted(Func<object, Task> callback, object state)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Creates a DefaultHttpContext whose response is backed by the given response feature.
+    /// </summary>
+    /// <param name="responseFeature">The response feature to install before the response is accessed.</param>
+    /// <returns>A new instance of the DefaultHttpContext class.</returns>
+    private static DefaultHttpContext CreateContextWithResponseFeature(IHttpResponseFeature responseFeature)
+    {
+        var features = new FeatureCollection();
+        features.Set<IHttpRequestFeature>(new HttpRequestFeature());
+        features.Set<IHttpResponseFeature>(responseFeature);
+
+        var context = new DefaultHttpContext(features);
+        context.Request.Path = "/grpc/test";
+        context.TraceIdentifier = "trace-123";
+        return context;
+    }
+
+    /// <summary>
+    /// Tests that the ErrorHandlingMiddleware class rethrows without writing an error body when the response has already started.
+    /// </summary>
+    [Fact]
+    public async Task InvokeAsync_WhenResponseAlreadyStarted_RethrowsWithoutWritingBody()
+    {
+        var feature = new StartedResponseFeature();
+        var context = CreateContextWithResponseFeature(feature);
+        var middleware = CreateMiddleware(_ => throw new InvalidOperationException("Stream failed mid-flight"));
+
+        var act = () => middleware.InvokeAsync(context);
+
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("Stream failed mid-flight");
+        feature.Body.Length.Should().Be(0);
+        feature.StatusCode.Should().Be(StatusCodes.Status200OK);
+        context.Response.ContentType.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Tests that the ErrorHandlingMiddleware class returns without writing a response when the client aborted the request.
+    /// </summary>
+    [Fact]
+    public async Task InvokeAsync_WhenClientAborted_ReturnsWithoutWritingResponse()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var context = CreateContext();
+        context.RequestAborted = cts.Token;
+        var middleware = CreateMiddleware(_ => throw new OperationCanceledException(cts.Token));
+
+        await middleware.InvokeAsync(context);
+
+        context.Response.ContentType.Should().BeNull();
+        context.Response.StatusCode.Should().Be(StatusCodes.Status200OK);
+        context.Response.Body.Length.Should().Be(0);
     }
 }
