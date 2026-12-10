@@ -365,12 +365,35 @@ public sealed class HttpClientFactory : IDisposable
     /// <returns>The HTTP response message.</returns>
     /// <exception cref="ConfigurationException">Thrown if URI or method is invalid.</exception>
     /// <exception cref="GrpcWebBridgeException">Thrown if the request fails.</exception>
-    public async Task<HttpResponseMessage> SendAsync(
+    public Task<HttpResponseMessage> SendAsync(
         string uri,
         HttpMethod method,
         HttpContent? content = null,
         Dictionary<string, string>? headers = null,
         string? clientName = null)
+    {
+        return SendAsync(uri, method, content, headers, clientName, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Sends a request with custom configuration, observing a cancellation token.
+    /// </summary>
+    /// <param name="uri">The request URI.</param>
+    /// <param name="method">The HTTP method.</param>
+    /// <param name="content">Optional request content. Ownership stays with the caller.</param>
+    /// <param name="headers">Optional request headers.</param>
+    /// <param name="clientName">Optional client name.</param>
+    /// <param name="cancellationToken">Aborts the in-flight request. Cancellation is reported as a <see cref="GrpcWebBridgeException"/>, not as <see cref="OperationCanceledException"/>.</param>
+    /// <returns>The HTTP response message. The caller must dispose it.</returns>
+    /// <exception cref="ConfigurationException">Thrown if URI or method is invalid.</exception>
+    /// <exception cref="GrpcWebBridgeException">Thrown if the request fails.</exception>
+    public async Task<HttpResponseMessage> SendAsync(
+        string uri,
+        HttpMethod method,
+        HttpContent? content,
+        Dictionary<string, string>? headers,
+        string? clientName,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(uri))
         {
@@ -398,7 +421,7 @@ public sealed class HttpClientFactory : IDisposable
                 }
             }
 
-            var response = await client.SendAsync(request).ConfigureAwait(false);
+            var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
             return response;
         }
         catch (HttpRequestException ex)

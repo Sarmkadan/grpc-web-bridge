@@ -255,19 +255,20 @@ public sealed class WebhookPublisher : IDisposable
                 };
 
                 var json = JsonUtility.Serialize(payload);
-                var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
 
-                var response = await _httpClientFactory.SendAsync(
+                using var response = await _httpClientFactory.SendAsync(
                     subscription.Url,
                     HttpMethod.Post,
                     content,
                     subscription.Headers,
-                    "webhook");
+                    "webhook",
+                    cancellationToken).ConfigureAwait(false);
 
                 // Only retry on 5xx server errors and timeouts
                 if (response.IsSuccessStatusCode)
                 {
-                    subscription.SuccessCount++;
+                    subscription.IncrementSuccessCount();
                     subscription.LastSuccessfulDelivery = DateTime.UtcNow;
                     _logger.LogDebug("Webhook delivered successfully: SubscriptionId={Id}, EventType={Type}, Attempt={Attempt}",
                         subscription.Id, webhookEvent.EventType, retryCount + 1);
@@ -303,35 +304,21 @@ public sealed class WebhookPublisher : IDisposable
                     continue;
                 }
 
-                subscription.FailureCount++;
                 _logger.LogWarning(ex, "Webhook delivery timed out after retries: SubscriptionId={Id}, EventType={Type}",
                     subscription.Id, webhookEvent.EventType);
-
-                if (subscription.FailureCount > _options.FailureThresholdForDisable)
-                {
-                    subscription.IsActive = false;
-                    _logger.LogError("Webhook subscription disabled due to excessive failures: SubscriptionId={Id}",
-                        subscription.Id);
-                }
 
                 break;
             }
             catch (Exception ex)
             {
-                subscription.FailureCount++;
+                // Shutdown is not a delivery failure
+                cancellationToken.ThrowIfCancellationRequested();
+
                 _logger.LogWarning(ex, "Webhook delivery failed: SubscriptionId={Id}, Retry={Retry}/{Max}",
                     subscription.Id, retryCount, maxRetries);
 
                 if (retryCount >= maxRetries)
                 {
-                    // Mark subscription as inactive after too many failures
-                    if (subscription.FailureCount > _options.FailureThresholdForDisable)
-                    {
-                        subscription.IsActive = false;
-                        _logger.LogError("Webhook subscription disabled due to excessive failures: SubscriptionId={Id}",
-                            subscription.Id);
-                    }
-
                     break;
                 }
 
@@ -339,6 +326,23 @@ public sealed class WebhookPublisher : IDisposable
                 int delayMs = CalculateRetryDelayWithJitter(retryCount, maxRetries);
                 await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        // Reached only when no attempt succeeded: count the event once, not once per attempt.
+        RecordFailure(subscription);
+    }
+
+    /// <summary>
+    /// Records one failed event for a subscription and disables it once the failure count exceeds the threshold.
+    /// </summary>
+    private void RecordFailure(WebhookSubscription subscription)
+    {
+        long failures = subscription.IncrementFailureCount();
+        if (failures > _options.FailureThresholdForDisable)
+        {
+            subscription.IsActive = false;
+            _logger.LogError("Webhook subscription disabled due to excessive failures: SubscriptionId={Id}",
+                subscription.Id);
         }
     }
 
@@ -351,8 +355,7 @@ public sealed class WebhookPublisher : IDisposable
         double baseDelayMs = Math.Pow(RetryBackoffBase, retryCount) * BaseRetryDelayMs;
 
         // Add jitter: random factor between 0.5 and 1.5
-        Random random = new Random();
-        double jitterFactor = 0.5 + (random.NextDouble() * 1.0);
+        double jitterFactor = 0.5 + (Random.Shared.NextDouble() * 1.0);
         double delayWithJitter = baseDelayMs * jitterFactor;
 
         // Cap at reasonable maximum for last retry
@@ -422,15 +425,37 @@ public sealed class WebhookSubscription
     /// </summary>
     public DateTime? LastSuccessfulDelivery { get; set; }
 
-    /// <summary>
-    /// Gets or sets the number of successful deliveries.
-    /// </summary>
-    public long SuccessCount { get; set; }
+    private long _successCount;
+    private long _failureCount;
 
     /// <summary>
-    /// Gets or sets the number of failed deliveries.
+    /// Gets or sets the number of successful deliveries. Safe to read while deliveries are in progress.
     /// </summary>
-    public long FailureCount { get; set; }
+    public long SuccessCount
+    {
+        get => Interlocked.Read(ref _successCount);
+        set => Interlocked.Exchange(ref _successCount, value);
+    }
+
+    /// <summary>
+    /// Gets or sets the number of events that failed after all retries. Counts one per event, not per attempt.
+    /// Safe to read while deliveries are in progress.
+    /// </summary>
+    public long FailureCount
+    {
+        get => Interlocked.Read(ref _failureCount);
+        set => Interlocked.Exchange(ref _failureCount, value);
+    }
+
+    /// <summary>
+    /// Atomically increments <see cref="SuccessCount"/> and returns the new value.
+    /// </summary>
+    internal long IncrementSuccessCount() => Interlocked.Increment(ref _successCount);
+
+    /// <summary>
+    /// Atomically increments <see cref="FailureCount"/> and returns the new value.
+    /// </summary>
+    internal long IncrementFailureCount() => Interlocked.Increment(ref _failureCount);
 
     /// <summary>
     /// Returns a string that represents the webhook subscription.
